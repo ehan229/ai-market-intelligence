@@ -1,12 +1,13 @@
 """SQLite storage. All SQL lives here so the database can be swapped later."""
 
+import json
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
@@ -21,6 +22,7 @@ CREATE TABLE IF NOT EXISTS documents (
     version           INTEGER NOT NULL,
     duplicate_of      INTEGER REFERENCES documents(id),
     ingested_at       TEXT NOT NULL,
+    metadata_sources  TEXT,
     UNIQUE (canonical_url, version),
     UNIQUE (document_group_id, version)
 );
@@ -64,13 +66,22 @@ class DocumentRepository:
         has_tables = self._conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'documents'"
         ).fetchone()
-        if has_tables and version != SCHEMA_VERSION:
+        if has_tables and version == 2:
+            self._migrate_from_2()
+        elif has_tables and version != SCHEMA_VERSION:
             raise RuntimeError(
                 f"database {path} uses an old schema; move or delete it and run again"
             )
         self._conn.executescript(
             f"BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
         )
+
+    def _migrate_from_2(self) -> None:
+        with self.transaction():
+            # Another connection may have migrated while this one waited for the lock.
+            if self._conn.execute("PRAGMA user_version").fetchone()[0] == 2:
+                self._conn.execute("ALTER TABLE documents ADD COLUMN metadata_sources TEXT")
+                self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     def close(self) -> None:
         self._conn.close()
@@ -122,12 +133,13 @@ class DocumentRepository:
         digest: str,
         version: int,
         duplicate_of: int | None,
+        metadata_sources: dict[str, str] | None = None,
     ) -> int:
         """Insert a snapshot. A group id of None starts a new version group."""
         document_id = self._conn.execute(
             "INSERT INTO documents (document_group_id, canonical_url, title, source_name,"
-            " published_at, raw_content, content_hash, version, duplicate_of, ingested_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " published_at, raw_content, content_hash, version, duplicate_of, ingested_at,"
+            " metadata_sources) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 document_group_id,
                 canonical_url,
@@ -139,6 +151,7 @@ class DocumentRepository:
                 version,
                 duplicate_of,
                 _now(),
+                json.dumps(metadata_sources) if metadata_sources else None,
             ),
         ).lastrowid
         if document_group_id is None:

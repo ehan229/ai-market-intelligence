@@ -1,4 +1,7 @@
-"""Command line entry point: python -m app.cli FILE [--url URL] [--title TITLE]"""
+"""Command line entry point: python -m app.cli [FILE] [--url URL] [--title TITLE]
+
+Without FILE, the page at --url is fetched.
+"""
 
 import argparse
 import json
@@ -12,14 +15,16 @@ from app.services.ingest import submit_document
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Ingest a text document.")
-    parser.add_argument("file", type=Path, help="UTF-8 text file")
-    parser.add_argument("--url", help="source URL (recorded, not fetched)")
+    parser.add_argument("file", type=Path, nargs="?", help="UTF-8 text file")
+    parser.add_argument("--url", help="source URL; fetched when no file is given")
     parser.add_argument("--title")
     parser.add_argument("--db", type=Path, default=Path("data/app.db"))
     args = parser.parse_args(argv)
+    if not args.file and not args.url:
+        parser.error("give a FILE or --url")
 
     try:
-        text = args.file.read_text(encoding="utf-8")
+        text = args.file.read_text(encoding="utf-8") if args.file else None
         args.db.parent.mkdir(parents=True, exist_ok=True)
         repo = DocumentRepository(args.db)
         try:

@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
@@ -5,6 +6,8 @@ import pytest
 
 from app.cli import main
 from app.db.repository import DocumentRepository
+from app.ingestion.extract import Page
+from app.ingestion.fetcher import FetchError
 from app.services.ingest import IngestStatus, SubmissionError, submit_document
 
 URL = "https://example.com/news/1"
@@ -160,3 +163,64 @@ def test_old_database_is_rejected_with_a_clear_message(tmp_path):
     old.close()
     with pytest.raises(RuntimeError, match="old schema"):
         DocumentRepository(path)
+
+
+PUBLISHED = datetime(2026, 12, 4, tzinfo=timezone(timedelta(hours=8)))
+PAGE = Page(text="alpha", title="Page title", source_name="Page site", published_at=PUBLISHED)
+
+
+def test_url_only_submission_fetches_and_records_metadata_origin(repo):
+    submission = submit_document(repo, url=URL, title="My title", fetcher=lambda url: PAGE)
+    row = repo.get(submission.result.document_id)
+    assert (row["raw_content"], row["title"], row["source_name"]) == (
+        "alpha",
+        "My title",
+        "Page site",
+    )
+    assert json.loads(row["metadata_sources"]) == {
+        "content": "page",
+        "title": "user",
+        "source_name": "page",
+        "published_at": "page",
+    }
+
+
+def test_given_text_is_never_replaced_by_a_fetch(repo):
+    def fail(url):
+        raise AssertionError("must not fetch")
+
+    result = submit_document(repo, "alpha", url=URL, fetcher=fail).result
+    row = repo.get(result.document_id)
+    assert json.loads(row["metadata_sources"]) == {"content": "user"}
+
+
+def test_failed_fetch_records_a_job_and_no_document(repo):
+    def broken(url):
+        raise FetchError("the site returned HTTP 403")
+
+    with pytest.raises(SubmissionError) as caught:
+        submit_document(repo, url=URL, fetcher=broken)
+    assert caught.value.code == "fetch_failed"
+    assert "submit the article text" in str(caught.value)
+    assert repo.get_job(caught.value.job_id)["status"] == "failed"
+    assert repo.count() == 0
+
+
+def test_out_of_range_date_is_invalid_input(repo):
+    with pytest.raises(SubmissionError, match="out of range"):
+        submit_document(repo, "alpha", published_at=datetime(1, 1, 1, tzinfo=PUBLISHED.tzinfo))
+
+
+def test_version_2_database_is_migrated_without_losing_data(tmp_path):
+    path = tmp_path / "v2.db"
+    repo = DocumentRepository(path)
+    submit_document(repo, "alpha")
+    repo.close()
+    old = sqlite3.connect(path)
+    old.executescript("ALTER TABLE documents DROP COLUMN metadata_sources; PRAGMA user_version=2;")
+    old.close()
+
+    migrated = DocumentRepository(path)
+    assert migrated.get(1)["raw_content"] == "alpha"
+    assert submit_document(migrated, "beta").result.document_id == 2
+    migrated.close()

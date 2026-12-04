@@ -1,7 +1,8 @@
 """HTTP layer. Business rules stay in app.services; this file only translates."""
 
+import json
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated
@@ -14,6 +15,7 @@ from pydantic import AwareDatetime, BaseModel, Field
 from starlette.exceptions import HTTPException
 
 from app.db.repository import DocumentRepository
+from app.ingestion.extract import Page, fetch_page
 from app.services.ingest import IngestStatus, SubmissionError, submit_document
 
 MAX_ID = 2**63 - 1
@@ -21,7 +23,9 @@ RecordId = Annotated[int, PathParam(ge=1, le=MAX_ID)]
 
 
 class DocumentIn(BaseModel):
-    text: str = Field(max_length=200_000)
+    """Send text, or only a url to have the page fetched."""
+
+    text: str | None = Field(default=None, max_length=200_000)
     url: str | None = Field(default=None, max_length=2048)
     title: str | None = Field(default=None, max_length=500)
     source_name: str | None = Field(default=None, max_length=200)
@@ -51,6 +55,7 @@ class DocumentSummary(BaseModel):
 
 class DocumentDetail(DocumentSummary):
     raw_content: str
+    metadata_sources: dict[str, str] | None
     versions: list[DocumentSummary]
 
 
@@ -78,10 +83,12 @@ def _error(status_code: int, code: str, message: str, **extra: object) -> JSONRe
     )
 
 
-def create_app(db_path: str | Path | None = None) -> FastAPI:
+def create_app(
+    db_path: str | Path | None = None, fetcher: Callable[[str], Page] = fetch_page
+) -> FastAPI:
     path = Path(db_path or os.getenv("APP_DB", "data/app.db"))
     path.parent.mkdir(parents=True, exist_ok=True)
-    app = FastAPI(title="AI Market Intelligence", version="0.2.0")
+    app = FastAPI(title="AI Market Intelligence", version="0.3.0")
 
     @contextmanager
     def repository() -> Iterator[DocumentRepository]:
@@ -94,9 +101,7 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
 
     @app.exception_handler(SubmissionError)
     def invalid_submission(request: Request, error: SubmissionError) -> JSONResponse:
-        return _error(
-            422, "invalid_input", str(error), job_id=error.job_id, request_id=error.request_id
-        )
+        return _error(422, error.code, str(error), job_id=error.job_id, request_id=error.request_id)
 
     @app.exception_handler(RequestValidationError)
     def invalid_request(request: Request, error: RequestValidationError) -> JSONResponse:
@@ -125,7 +130,7 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
     @app.post("/api/v1/documents", status_code=201)
     def create_document(body: DocumentIn, response: Response) -> SubmissionOut:
         with repository() as repo:
-            submission = submit_document(repo, **body.model_dump())
+            submission = submit_document(repo, **body.model_dump(), fetcher=fetcher)
         result = submission.result
         if result.status == IngestStatus.EXACT_DUPLICATE:
             response.status_code = 200
@@ -155,7 +160,13 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
             if row is None:
                 raise HTTPException(404, "document not found")
             versions = [dict(item) for item in repo.versions(row["document_group_id"])]
-        return DocumentDetail(**dict(row), versions=versions)
+        record = dict(row)
+        stored = record.pop("metadata_sources")
+        return DocumentDetail(
+            **record,
+            metadata_sources=json.loads(stored) if stored else None,
+            versions=versions,
+        )
 
     @app.get("/api/v1/jobs/{job_id}")
     def get_job(job_id: RecordId) -> JobOut:

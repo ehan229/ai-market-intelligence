@@ -1,6 +1,6 @@
 # AI Market Intelligence: Product Requirements Document
 
-- Version: v0.3
+- Version: v0.4
 - Date: 2026-12-04
 - Repository: https://github.com/ehan229/ai-market-intelligence
 - Stage: MVP in development
@@ -26,14 +26,15 @@ Principles:
 
 | Capability | Status |
 |---|---|
-| Text file input (CLI; URL is recorded only) | Implemented |
+| CLI input: text file or URL | Implemented |
 | URL canonicalization, content hashing, exact deduplication | Implemented |
 | Version history for a URL | Implemented |
 | SQLite storage | Implemented (interim) |
-| Version group ID, source name and publication time (user-supplied) | Implemented |
+| Version group ID, source name and publication time (user-supplied or from the page) | Implemented |
 | Job records | Implemented (no per-stage records yet) |
 | FastAPI: submit and query documents, query jobs, health check | Implemented (local only, no authentication) |
-| Web fetching, AI analysis, semantic deduplication, retrieval, deployment | Not implemented |
+| Safe web fetching and text extraction | Implemented (not yet verified against real sites) |
+| AI analysis, semantic deduplication, retrieval, deployment | Not implemented |
 
 ## 3. Scope
 
@@ -64,6 +65,8 @@ Accepts text or a URL, with optional title, source and publication time.
 - A failed fetch returns the reason and allows the text to be submitted instead.
 - Precedence on conflict: user input > page extraction > model extraction. The origin of each value is kept.
 - Unavailable fields are null, not empty strings.
+- A page is fetched only when a URL is given without text.
+- The submitted URL (not the redirect target) and the extracted text are stored; raw HTML is not.
 
 ### FR-02 Normalization and exact deduplication
 
@@ -73,7 +76,8 @@ Rules are matched from top to bottom:
 |---|---|---|
 | Same URL, text equals its latest version | `exact_duplicate` | Return the existing record |
 | Same URL, text differs from its latest version | `updated` | New version; set `duplicate_of` if any snapshot has the same text |
-| No URL, text already stored | `exact_duplicate` | Return the earliest record |
+| No URL, text already stored, source name not yet recorded for it | `same_content` | New source record with `duplicate_of` |
+| No URL, text already stored, otherwise | `exact_duplicate` | Return that source's record, or the earliest if no source was given |
 | New URL, text already stored | `same_content` | New source record with `duplicate_of` |
 | Otherwise | `new` | New record |
 
@@ -81,7 +85,7 @@ Rules are matched from top to bottom:
 - URL canonicalization: lowercase scheme and host; drop default port, fragment, user info, `utm_*`, `fbclid`, `gclid` and trailing path slash; sort query parameters.
 - Before hashing: apply Unicode NFKC, collapse all whitespace (including line breaks) to one space, trim; then SHA-256.
 - Only body text is compared. A title-only change is not an update.
-- Known limitations: NFKC flattens characters such as superscripts (`10²` and `102` hash the same); line breaks in Chinese text become spaces and may change the hash. Revisit before M3.
+- Known limitations: NFKC flattens characters such as superscripts (`10²` and `102` hash the same); line breaks in Chinese text become spaces and may change the hash. Reviewed at M3 and kept (changing the rules would invalidate stored hashes).
 
 ### FR-03 Fact extraction and evidence
 
@@ -162,8 +166,9 @@ Requests and responses are validated, with a uniform error format. The MVP is sy
 
 ## 6. Technical Approach and Pipeline
 
-Modular monolith: Python 3.12+, FastAPI, Pydantic, HTTPX, Trafilatura, PostgreSQL + pgvector, Pytest, Ruff, Docker Compose.
+Modular monolith: Python 3.12+, FastAPI, Pydantic, BeautifulSoup, PostgreSQL + pgvector, Pytest, Ruff, Docker Compose.
 
+- Web fetching uses the standard library `http.client` so it can connect to the checked IP.
 - SQLite for now; migrate to PostgreSQL before semantic retrieval, adding SQLAlchemy and Alembic.
 - LLM and embedding calls go through an adapter, with a mock implementation that needs no API key.
 - Deterministic pipeline for the MVP; consider LangGraph only if branching becomes complex.
@@ -191,7 +196,7 @@ All times are stored in UTC.
 ## 8. Security and Compliance
 
 - Secrets only in environment variables; provide `.env.example`.
-- SSRF protection: restrict schemes, reject private addresses, check every redirect, handle DNS rebinding, limit response size and timeouts.
+- SSRF protection: restrict schemes, reject private addresses, check every redirect, handle DNS rebinding, limit response size and timeouts. Only default ports 80/443; environment proxies are not used.
 - Treat web content as untrusted input and guard against prompt injection.
 - Authentication and rate limiting are required before cloud deployment.
 - Commit only self-written, fictional or clearly licensed samples. Do not publish a former employer's prompts or editorial rules without confirmation.

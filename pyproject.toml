@@ -1,8 +1,8 @@
 [project]
 name = "ai-market-intelligence"
-version = "0.2.0"
+version = "0.3.0"
 requires-python = ">=3.12"
-dependencies = ["fastapi", "uvicorn"]
+dependencies = ["beautifulsoup4", "certifi", "fastapi", "uvicorn"]
 
 [project.optional-dependencies]
 dev = ["httpx2", "pytest", "ruff"]

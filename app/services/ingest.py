@@ -1,11 +1,14 @@
 """Decide what an incoming document is, relative to what is already stored."""
 
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 
 from app.db.repository import DocumentRepository
+from app.ingestion.extract import Page, fetch_page
+from app.ingestion.fetcher import FetchError
 from app.processing.normalize import canonicalize_url, content_hash, normalize_text
 
 
@@ -34,8 +37,11 @@ class Submission:
 class SubmissionError(ValueError):
     """Invalid input. The failure is recorded as a job."""
 
-    def __init__(self, message: str, job_id: int, request_id: str) -> None:
+    def __init__(
+        self, message: str, job_id: int, request_id: str, code: str = "invalid_input"
+    ) -> None:
         super().__init__(message)
+        self.code = code
         self.job_id = job_id
         self.request_id = request_id
 
@@ -50,7 +56,10 @@ def _to_utc(value: datetime | None) -> str | None:
         return None
     if value.utcoffset() is None:
         raise ValueError("published_at must include a timezone")
-    return value.astimezone(UTC).isoformat()
+    try:
+        return value.astimezone(UTC).isoformat()
+    except OverflowError as error:
+        raise ValueError("published_at is out of range") from error
 
 
 def _ingest(
@@ -60,6 +69,7 @@ def _ingest(
     title: str | None,
     source_name: str | None,
     published_at: datetime | None,
+    metadata_sources: dict[str, str],
 ) -> IngestResult:
     """Apply the decision table. The caller must hold a transaction."""
     if not normalize_text(text):
@@ -113,23 +123,57 @@ def _ingest(
         digest=digest,
         version=version,
         duplicate_of=original_id,
+        metadata_sources=metadata_sources,
     )
     return IngestResult(status, document_id, version, original_id)
 
 
+def _merge_metadata(
+    page: Page | None, **given: str | datetime | None
+) -> tuple[dict[str, str | datetime | None], dict[str, str]]:
+    """User values win over page values. Record where each value came from."""
+    values: dict[str, str | datetime | None] = {}
+    sources = {"content": "page" if page else "user"}
+    for name, value in given.items():
+        if isinstance(value, str):
+            value = _optional(value)
+        origin = "user"
+        if value is None and page:
+            value, origin = getattr(page, name), "page"
+        values[name] = value
+        if value is not None:
+            sources[name] = origin
+    return values, sources
+
+
 def submit_document(
     repo: DocumentRepository,
-    text: str,
+    text: str | None = None,
     url: str | None = None,
     title: str | None = None,
     source_name: str | None = None,
     published_at: datetime | None = None,
+    fetcher: Callable[[str], Page] = fetch_page,
 ) -> Submission:
-    """Ingest a document and record a job for both success and invalid input."""
+    """Ingest a document and record a job for both success and failure.
+
+    The page is fetched only when no text is given, and outside any transaction.
+    """
     request_id = uuid.uuid4().hex
     try:
+        url = _optional(url)
+        page = None
+        if not _optional(text):
+            if not url:
+                raise ValueError("document text is empty and no url was given")
+            canonicalize_url(url)
+            page = fetcher(url)
+            text = page.text
+        values, sources = _merge_metadata(
+            page, title=title, source_name=source_name, published_at=published_at
+        )
         with repo.transaction():
-            result = _ingest(repo, text, url, title, source_name, published_at)
+            result = _ingest(repo, text, url, metadata_sources=sources, **values)
             job_id = repo.insert_job(
                 request_id=request_id,
                 document_id=result.document_id,
@@ -137,9 +181,13 @@ def submit_document(
                 result=result.status.value,
             )
     except ValueError as error:
+        code, message = "invalid_input", str(error)
+        if isinstance(error, FetchError):
+            code = "fetch_failed"
+            message = f"{message}. You can submit the article text instead."
         with repo.transaction():
             job_id = repo.insert_job(
-                request_id=request_id, document_id=None, status="failed", error=str(error)
+                request_id=request_id, document_id=None, status="failed", error=message
             )
-        raise SubmissionError(str(error), job_id, request_id) from error
+        raise SubmissionError(message, job_id, request_id, code) from error
     return Submission(result, job_id, request_id)

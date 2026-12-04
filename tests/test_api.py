@@ -5,6 +5,8 @@ pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient  # noqa: E402
 
 from app.api.main import create_app  # noqa: E402
+from app.ingestion.extract import Page  # noqa: E402
+from app.ingestion.fetcher import FetchError  # noqa: E402
 
 BODY = {"text": "Acme raised $5M.", "url": "https://example.com/news/1"}
 
@@ -82,3 +84,21 @@ def test_errors_share_one_format(client, method, path, status, code):
     response = client.request(method, path)
     assert response.status_code == status
     assert response.json()["error"]["code"] == code
+
+
+def test_url_only_submission_and_fetch_failure(tmp_path):
+    def fake_fetch(url):
+        if url.endswith("/blocked"):
+            raise FetchError("the site returned HTTP 403")
+        return Page(text="Fetched article text.", title="Fetched title")
+
+    client = TestClient(create_app(tmp_path / "fetch.db", fetcher=fake_fetch))
+    created = client.post("/api/v1/documents", json={"url": "https://example.com/ok"})
+    assert created.status_code == 201
+    detail = client.get(f"/api/v1/documents/{created.json()['document_id']}").json()
+    assert detail["title"] == "Fetched title"
+    assert detail["metadata_sources"] == {"content": "page", "title": "page"}
+
+    failed = client.post("/api/v1/documents", json={"url": "https://example.com/blocked"})
+    assert failed.status_code == 422
+    assert failed.json()["error"]["code"] == "fetch_failed"
