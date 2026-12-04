@@ -63,3 +63,8 @@ A database created by version 0.1 must be moved or deleted.
 2. LLM fact extraction with evidence quotes
 3. PostgreSQL, pgvector and semantic deduplication
 4. Docker Compose and CI
+
+## AI assistance
+
+Code and documentation in this repository are drafted with AI assistance (Claude).
+I set the requirements and am responsible for reviewing and testing what gets merged.
