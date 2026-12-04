@@ -1,11 +1,18 @@
+import sqlite3
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
 from app.cli import main
 from app.db.repository import DocumentRepository
-from app.services.ingest import IngestStatus, ingest_document
+from app.services.ingest import IngestStatus, SubmissionError, submit_document
 
 URL = "https://example.com/news/1"
 OTHER_URL = "https://example.org/reprint"
+
+
+def ingest_document(repo, text, **kwargs):
+    return submit_document(repo, text, **kwargs).result
 
 
 @pytest.fixture
@@ -57,3 +64,65 @@ def test_cli_reports_a_missing_file(tmp_path, capsys):
     code = main([str(tmp_path / "missing.txt"), "--db", str(tmp_path / "a.db")])
     assert code == 1
     assert "error:" in capsys.readouterr().err
+
+
+def test_changed_url_text_matching_another_document_is_an_update(repo):
+    ingest_document(repo, "alpha", url=URL)
+    other = ingest_document(repo, "beta", url=OTHER_URL)
+    result = ingest_document(repo, "beta", url=URL)
+    assert result.status == IngestStatus.UPDATED
+    assert result.duplicate_of == other.document_id
+
+
+def test_reverting_to_old_text_creates_a_version_in_the_same_group(repo):
+    first = ingest_document(repo, "alpha", url=URL)
+    ingest_document(repo, "beta", url=URL)
+    reverted = ingest_document(repo, "alpha", url=URL)
+    assert (reverted.status, reverted.version) == (IngestStatus.UPDATED, 3)
+    assert reverted.duplicate_of == first.document_id
+    assert len(repo.versions(first.document_id)) == 3
+    assert [row["version"] for row in repo.list_latest(10, 0)] == [3]
+    assert repo.count_groups() == 1
+
+
+def test_texts_without_url_form_separate_groups(repo):
+    ingest_document(repo, "alpha")
+    ingest_document(repo, "beta")
+    assert repo.count_groups() == 2
+
+
+def test_metadata_is_stored_in_utc_and_blanks_become_null(repo):
+    published = datetime(2026, 12, 4, 8, 0, tzinfo=timezone(timedelta(hours=8)))
+    result = ingest_document(repo, "alpha", title="  ", published_at=published)
+    row = repo.get(result.document_id)
+    assert row["title"] is None
+    assert row["published_at"] == "2026-12-04T00:00:00+00:00"
+
+
+def test_successful_submission_records_a_job(repo):
+    submission = submit_document(repo, "alpha")
+    job = repo.get_job(submission.job_id)
+    assert (job["status"], job["result"]) == ("succeeded", "new")
+    assert job["document_id"] == submission.result.document_id
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"url": "file:///etc/passwd"}, {"published_at": datetime(2026, 12, 4)}],
+)
+def test_invalid_input_records_a_failed_job_and_no_document(repo, kwargs):
+    with pytest.raises(SubmissionError) as caught:
+        submit_document(repo, "alpha", **kwargs)
+    job = repo.get_job(caught.value.job_id)
+    assert job["status"] == "failed"
+    assert job["document_id"] is None
+    assert repo.count() == 0
+
+
+def test_old_database_is_rejected_with_a_clear_message(tmp_path):
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)
+    old.execute("CREATE TABLE documents (id INTEGER PRIMARY KEY)")
+    old.close()
+    with pytest.raises(RuntimeError, match="old schema"):
+        DocumentRepository(path)
