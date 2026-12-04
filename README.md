@@ -49,6 +49,10 @@ A database created by version 0.1 must be moved or deleted.
 
 - Exact matching runs first because it is cheap and explainable.
 - Reprints are stored with `duplicate_of`, so every source stays traceable.
+- Text submitted without a URL preserves a new nonblank source name as a reprint.
+  Repeating the same content and source reuses its existing record. Source names
+  are trimmed and compared case-sensitively; submissions with no source name or
+  URL reuse an existing content match.
 - SQLite keeps the early steps simple. PostgreSQL with pgvector is planned
   when semantic search is added; SQL is isolated in `app/db/repository.py`.
 

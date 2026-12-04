@@ -45,6 +45,22 @@ def test_list_shows_only_latest_version(client):
     assert "raw_content" not in listing["items"][0]
 
 
+def test_pasted_reprint_preserves_source_and_links_to_original(client):
+    body = {"text": "Acme raised $5M.", "source_name": "Outlet A"}
+    first = client.post("/api/v1/documents", json=body).json()
+    response = client.post("/api/v1/documents", json={**body, "source_name": "Outlet B"})
+    assert response.status_code == 201
+    reprint = response.json()
+    assert reprint["status"] == "same_content"
+    assert reprint["duplicate_of"] == first["document_id"]
+    detail = client.get(f"/api/v1/documents/{reprint['document_id']}").json()
+    assert detail["source_name"] == "Outlet B"
+    again = client.post("/api/v1/documents", json={**body, "source_name": "Outlet B"})
+    assert again.status_code == 200
+    assert again.json()["document_id"] == reprint["document_id"]
+    assert client.get("/api/v1/documents").json()["total"] == 2
+
+
 def test_invalid_input_returns_error_with_job(client):
     response = client.post("/api/v1/documents", json={"text": "   "})
     assert response.status_code == 422
