@@ -1,7 +1,7 @@
 # AI Market Intelligence
 
-A research tool for tracking news and market events. Early stage: only the ingestion
-and exact-deduplication core exists so far.
+A research tool for tracking news and market events. Early stage: ingestion, exact
+deduplication and a small HTTP API.
 
 ## What works today
 
@@ -9,7 +9,8 @@ and exact-deduplication core exists so far.
 - URL canonicalization and normalized-content hashing
 - Four outcomes: `new`, `exact_duplicate`, `same_content`, `updated`
 - Version history when the text behind a known URL changes
-- SQLite storage, no third-party runtime dependencies
+- SQLite storage with version groups and job records
+- FastAPI endpoints to submit and query documents and jobs
 
 ## Quick start
 
@@ -18,18 +19,37 @@ Requires Python 3.12+.
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install pytest ruff
+pip install -r requirements-dev.txt
 python -m app.cli examples/sample_news.txt --url https://example.com/news/1
 pytest
 ```
 
 Run the ingest command twice: the second run reports `exact_duplicate`.
 
+## API
+
+```bash
+uvicorn app.api.main:create_app --factory --reload
+```
+
+Open http://127.0.0.1:8000/docs. The database path can be set with `APP_DB`.
+The API has no authentication; run it locally only.
+
+| Method and path | Purpose |
+|---|---|
+| POST `/api/v1/documents` | Submit text |
+| GET `/api/v1/documents` | List the latest version of each document |
+| GET `/api/v1/documents/{id}` | Detail and version history |
+| GET `/api/v1/jobs/{id}` | Job record |
+| GET `/health` | Health check |
+
+A database created by version 0.1 must be moved or deleted.
+
 ## Design notes
 
 - Exact matching runs first because it is cheap and explainable.
 - Reprints are stored with `duplicate_of`, so every source stays traceable.
-- SQLite keeps this first step dependency-free. PostgreSQL with pgvector is planned
+- SQLite keeps the early steps simple. PostgreSQL with pgvector is planned
   when semantic search is added; SQL is isolated in `app/db/repository.py`.
 
 ## Known limitations
@@ -39,8 +59,7 @@ Run the ingest command twice: the second run reports `exact_duplicate`.
 
 ## Roadmap (not implemented)
 
-1. FastAPI endpoints
-2. Safe URL fetching with SSRF protection
-3. LLM fact extraction with evidence quotes
-4. PostgreSQL, pgvector and semantic deduplication
-5. Docker Compose and CI
+1. Safe URL fetching with SSRF protection
+2. LLM fact extraction with evidence quotes
+3. PostgreSQL, pgvector and semantic deduplication
+4. Docker Compose and CI

@@ -1,11 +1,11 @@
 [project]
 name = "ai-market-intelligence"
-version = "0.1.0"
+version = "0.2.0"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = ["fastapi", "uvicorn"]
 
 [project.optional-dependencies]
-dev = ["pytest", "ruff"]
+dev = ["httpx2", "pytest", "ruff"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

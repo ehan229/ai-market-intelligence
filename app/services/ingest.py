@@ -1,6 +1,8 @@
 """Decide what an incoming document is, relative to what is already stored."""
 
+import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
 
 from app.db.repository import DocumentRepository
@@ -22,54 +24,118 @@ class IngestResult:
     duplicate_of: int | None = None
 
 
-def ingest_document(
+@dataclass(frozen=True)
+class Submission:
+    result: IngestResult
+    job_id: int
+    request_id: str
+
+
+class SubmissionError(ValueError):
+    """Invalid input. The failure is recorded as a job."""
+
+    def __init__(self, message: str, job_id: int, request_id: str) -> None:
+        super().__init__(message)
+        self.job_id = job_id
+        self.request_id = request_id
+
+
+def _optional(value: str | None) -> str | None:
+    """Blank strings are stored as NULL."""
+    return value.strip() or None if value else None
+
+
+def _to_utc(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.utcoffset() is None:
+        raise ValueError("published_at must include a timezone")
+    return value.astimezone(UTC).isoformat()
+
+
+def _ingest(
+    repo: DocumentRepository,
+    text: str,
+    url: str | None,
+    title: str | None,
+    source_name: str | None,
+    published_at: datetime | None,
+) -> IngestResult:
+    """Apply the decision table. The caller must hold a transaction."""
+    if not normalize_text(text):
+        raise ValueError("document text is empty")
+
+    url = _optional(url)
+    canonical_url = canonicalize_url(url) if url else None
+    published = _to_utc(published_at)
+    digest = content_hash(text)
+
+    previous = repo.latest_by_url(canonical_url) if canonical_url else None
+    if previous and previous["content_hash"] == digest:
+        return IngestResult(
+            IngestStatus.EXACT_DUPLICATE,
+            previous["id"],
+            previous["version"],
+            previous["duplicate_of"],
+        )
+
+    match = repo.first_by_hash(digest)
+    original_id = (match["duplicate_of"] or match["id"]) if match else None
+
+    # Pasted text with no URL adds no new provenance, so it is not stored twice.
+    if match and canonical_url is None:
+        return IngestResult(
+            IngestStatus.EXACT_DUPLICATE,
+            match["id"],
+            match["version"],
+            match["duplicate_of"],
+        )
+
+    version = previous["version"] + 1 if previous else 1
+    if previous:
+        status = IngestStatus.UPDATED
+    elif match:
+        status = IngestStatus.SAME_CONTENT
+    else:
+        status = IngestStatus.NEW
+
+    document_id = repo.insert(
+        document_group_id=previous["document_group_id"] if previous else None,
+        canonical_url=canonical_url,
+        title=_optional(title),
+        source_name=_optional(source_name),
+        published_at=published,
+        raw_content=text,
+        digest=digest,
+        version=version,
+        duplicate_of=original_id,
+    )
+    return IngestResult(status, document_id, version, original_id)
+
+
+def submit_document(
     repo: DocumentRepository,
     text: str,
     url: str | None = None,
     title: str | None = None,
-) -> IngestResult:
-    if not normalize_text(text):
-        raise ValueError("document text is empty")
-
-    canonical_url = canonicalize_url(url) if url else None
-    digest = content_hash(text)
-
-    with repo.transaction():
-        previous = repo.latest_by_url(canonical_url) if canonical_url else None
-        if previous and previous["content_hash"] == digest:
-            return IngestResult(
-                IngestStatus.EXACT_DUPLICATE,
-                previous["id"],
-                previous["version"],
-                previous["duplicate_of"],
+    source_name: str | None = None,
+    published_at: datetime | None = None,
+) -> Submission:
+    """Ingest a document and record a job for both success and invalid input."""
+    request_id = uuid.uuid4().hex
+    try:
+        with repo.transaction():
+            result = _ingest(repo, text, url, title, source_name, published_at)
+            job_id = repo.insert_job(
+                request_id=request_id,
+                document_id=result.document_id,
+                status="succeeded",
+                result=result.status.value,
             )
-
-        match = repo.first_by_hash(digest)
-        original_id = (match["duplicate_of"] or match["id"]) if match else None
-
-        # Pasted text with no URL adds no new provenance, so it is not stored twice.
-        if match and canonical_url is None:
-            return IngestResult(
-                IngestStatus.EXACT_DUPLICATE,
-                match["id"],
-                match["version"],
-                match["duplicate_of"],
+    except ValueError as error:
+        with repo.transaction():
+            job_id = repo.insert_job(
+                request_id=request_id, document_id=None, status="failed", error=str(error)
             )
-
-        version = previous["version"] + 1 if previous else 1
-        if previous:
-            status = IngestStatus.UPDATED
-        elif match:
-            status = IngestStatus.SAME_CONTENT
-        else:
-            status = IngestStatus.NEW
-
-        document_id = repo.insert(
-            canonical_url=canonical_url,
-            title=title,
-            raw_content=text,
-            digest=digest,
-            version=version,
-            duplicate_of=original_id,
-        )
-        return IngestResult(status, document_id, version, original_id)
+        raise SubmissionError(str(error), job_id, request_id) from error
+    return Submission(result, job_id, request_id)

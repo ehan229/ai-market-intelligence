@@ -7,7 +7,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from app.db.repository import DocumentRepository
-from app.services.ingest import ingest_document
+from app.services.ingest import submit_document
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -23,14 +23,14 @@ def main(argv: list[str] | None = None) -> int:
         args.db.parent.mkdir(parents=True, exist_ok=True)
         repo = DocumentRepository(args.db)
         try:
-            result = ingest_document(repo, text, url=args.url, title=args.title)
+            submission = submit_document(repo, text, url=args.url, title=args.title)
         finally:
             repo.close()
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, RuntimeError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
 
-    print(json.dumps(asdict(result)))
+    print(json.dumps({**asdict(submission.result), "job_id": submission.job_id}))
     return 0
 
 
