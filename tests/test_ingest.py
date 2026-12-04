@@ -54,6 +54,40 @@ def test_pasted_text_without_url_is_not_stored_twice(repo):
     assert repo.count() == 1
 
 
+@pytest.mark.parametrize("original_url", [None, URL])
+def test_pasted_reprint_preserves_source_and_repeated_source_is_idempotent(repo, original_url):
+    first = ingest_document(repo, "alpha", url=original_url, source_name="Outlet A")
+    reprint = ingest_document(repo, "alpha", source_name="  Outlet B  ")
+    again = ingest_document(repo, "alpha", source_name="Outlet B")
+
+    assert reprint.status == IngestStatus.SAME_CONTENT
+    assert reprint.document_id != first.document_id
+    assert reprint.duplicate_of == first.document_id
+    assert repo.get(reprint.document_id)["source_name"] == "Outlet B"
+    assert again.status == IngestStatus.EXACT_DUPLICATE
+    assert again.document_id == reprint.document_id
+    assert repo.count() == 2
+
+
+def test_named_source_is_preserved_when_original_source_is_unknown(repo):
+    first = ingest_document(repo, "alpha")
+    named = ingest_document(repo, "alpha", source_name="Outlet A")
+    assert named.status == IngestStatus.SAME_CONTENT
+    assert named.duplicate_of == first.document_id
+    assert repo.get(named.document_id)["source_name"] == "Outlet A"
+    assert repo.get(first.document_id)["source_name"] is None
+    assert repo.count() == 2
+
+
+@pytest.mark.parametrize("submitted_source", ["Outlet A", None, "  "])
+def test_pasted_text_with_no_new_source_reuses_existing_record(repo, submitted_source):
+    first = ingest_document(repo, "alpha", url=URL, source_name="Outlet A")
+    again = ingest_document(repo, "alpha", source_name=submitted_source)
+    assert again.status == IngestStatus.EXACT_DUPLICATE
+    assert again.document_id == first.document_id
+    assert repo.count() == 1
+
+
 def test_empty_text_is_rejected(repo):
     with pytest.raises(ValueError):
         ingest_document(repo, " \n ")

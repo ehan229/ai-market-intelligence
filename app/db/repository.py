@@ -103,6 +103,13 @@ class DocumentRepository:
             (digest,),
         ).fetchone()
 
+    def first_by_hash_and_source(self, digest: str, source_name: str) -> sqlite3.Row | None:
+        return self._conn.execute(
+            "SELECT * FROM documents WHERE content_hash = ? AND source_name = ?"
+            " ORDER BY id LIMIT 1",
+            (digest, source_name),
+        ).fetchone()
+
     def insert(
         self,
         *,

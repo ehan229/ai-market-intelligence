@@ -66,6 +66,7 @@ def _ingest(
         raise ValueError("document text is empty")
 
     url = _optional(url)
+    source_name = _optional(source_name)
     canonical_url = canonicalize_url(url) if url else None
     published = _to_utc(published_at)
     digest = content_hash(text)
@@ -82,14 +83,17 @@ def _ingest(
     match = repo.first_by_hash(digest)
     original_id = (match["duplicate_of"] or match["id"]) if match else None
 
-    # Pasted text with no URL adds no new provenance, so it is not stored twice.
+    # A named source adds provenance even without a URL. Reuse its own matching
+    # record; unnamed submissions can reuse any record with the same content.
     if match and canonical_url is None:
-        return IngestResult(
-            IngestStatus.EXACT_DUPLICATE,
-            match["id"],
-            match["version"],
-            match["duplicate_of"],
-        )
+        source_match = repo.first_by_hash_and_source(digest, source_name) if source_name else match
+        if source_match:
+            return IngestResult(
+                IngestStatus.EXACT_DUPLICATE,
+                source_match["id"],
+                source_match["version"],
+                source_match["duplicate_of"],
+            )
 
     version = previous["version"] + 1 if previous else 1
     if previous:
@@ -103,7 +107,7 @@ def _ingest(
         document_group_id=previous["document_group_id"] if previous else None,
         canonical_url=canonical_url,
         title=_optional(title),
-        source_name=_optional(source_name),
+        source_name=source_name,
         published_at=published,
         raw_content=text,
         digest=digest,
